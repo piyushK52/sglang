@@ -56,6 +56,11 @@ class MiniMaxH3SamplingParams(SamplingParams):
         metadata={"batch_sig_exclude": True},
     )
     reference_resize_mode: str = MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE
+    # Keep the output audio track equal to the first reference audio instead of
+    # generating it: the target audio rows are clamped to that clean latent
+    # (renoised to each step's sigma), so only the video is denoised, against
+    # the real recording. Needs an audio reference.
+    pin_reference_audio: bool = False
 
     @classmethod
     def video_request_extra_fields(cls) -> frozenset[str]:
@@ -71,6 +76,7 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "imgvid_cond_noise_aug_for_inference",
                 "audio_cond_noise_aug_for_inference",
                 "reference_resize_mode",
+                "pin_reference_audio",
             }
         )
 
@@ -301,6 +307,11 @@ class MiniMaxH3SamplingParams(SamplingParams):
                 "reference_resize_mode must be one of {'match', 'max', 'diffusers'}, "
                 f"got {self.reference_resize_mode!r}"
             )
+        if not isinstance(self.pin_reference_audio, bool):
+            raise ValueError(
+                "pin_reference_audio must be a bool, "
+                f"got {self.pin_reference_audio!r}"
+            )
 
     def build_request_extra(self, *, _seed_override: int | None = None) -> dict:
         _optional_unit_float(
@@ -445,9 +456,57 @@ class PikaH3FlexSamplingParams(MiniMaxH3SamplingParams):
                 )
 
 
+@dataclass
+class PiH3SamplingParams(MiniMaxH3SamplingParams):
+    """pi-H3: two or four Euler steps on the adapters' trained knots."""
+
+    num_inference_steps: int = 4
+    quality: str = "lossless"
+
+    @staticmethod
+    def trained_steps(model_variant: str | None) -> int:
+        """The 2step variants take two DiT forwards, the root and 4step four."""
+        variant = (model_variant or "4step").strip().lower()
+        return 2 if variant.startswith("2step") else 4
+
+    def _adjust(self, server_args) -> None:
+        # the step count is a property of the served variant
+        if "num_inference_steps" not in getattr(self, "_explicit_fields", set()):
+            variant = getattr(server_args, "model_variant", None)
+            subfolder = getattr(server_args, "model_subfolder", None)
+            if variant is None and subfolder:
+                # a variant picked by directory: 2step, 2step_vae, ...
+                variant = os.path.basename(os.path.normpath(subfolder))
+            self.num_inference_steps = self.trained_steps(variant)
+        super()._adjust(server_args)
+
+    def _validate(self) -> None:
+        super()._validate()
+        if self.num_inference_steps not in (2, 4):
+            raise ValueError(
+                "pi-H3 adapters are distilled for 2 or 4 steps (the 2step and "
+                f"4step variants); got num_inference_steps={self.num_inference_steps}"
+            )
+        if self.task is not None and self.task.strip().lower() not in (
+            "t2va",
+            "fl2va",
+        ):
+            raise ValueError(
+                f"pi-H3 serves t2va and fl2va only (got task={self.task!r})"
+            )
+        # the adapters were trained at video shift 12 / audio shift 3
+        for name, trained in (("flow_shift", 12.0), ("audio_flow_shift", 3.0)):
+            value = getattr(self, name)
+            if value is not None and float(value) != trained:
+                raise ValueError(
+                    f"pi-H3 adapters were trained at {name}={trained:g}; got {value}"
+                )
+
+
 __all__ = [
     "FastH3OmniSamplingParams",
     "FastH3SamplingParams",
     "MiniMaxH3SamplingParams",
+    "PiH3SamplingParams",
     "PikaH3FlexSamplingParams",
 ]
